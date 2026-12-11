@@ -154,12 +154,41 @@ static DEVICE_ATTR(sec_ts_regread, 0660, sec_ts_regread_show, NULL);
 static DEVICE_ATTR(sec_ts_gesture_status, 0660, sec_ts_gesture_status_show,
 									 NULL);
 
+/* Enable double-tap wake while the display is off. */
+static ssize_t dt2w_show(struct device *dev,
+			 struct device_attribute *attr, char *buf)
+{
+	struct sec_ts_data *ts = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", ts->lowpower_status ? 1 : 0);
+}
+
+static ssize_t dt2w_store(struct device *dev,
+			  struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct sec_ts_data *ts = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	ts->lowpower_flag = enable ? SEC_TS_LOWP_FLAG_AOD : 0;
+	ts->lowpower_status = enable ? TO_LOWPOWER_MODE : TO_TOUCH_MODE;
+	return count;
+}
+
+static DEVICE_ATTR(dt2w, 0660, dt2w_show, dt2w_store);
+
 static struct attribute *cmd_attributes[] = {
 		&dev_attr_sec_ts_reg.attr,
 		&dev_attr_sec_ts_regreadsize.attr,
 		&dev_attr_sec_ts_enter_recovery.attr,
 		&dev_attr_sec_ts_regread.attr,
 		&dev_attr_sec_ts_gesture_status.attr,
+		&dev_attr_dt2w.attr,
 		NULL,
 };
 
@@ -713,6 +742,27 @@ static void sec_ts_read_event(struct sec_ts_data *ts) {
 			break;
 
 		case SEC_TS_Gesture_Event:
+			memcpy(ts->gesture_status, read_event_buff,
+			       sizeof(ts->gesture_status));
+			input_info(true, &ts->client->dev,
+				   "gesture event: %02x %02x %02x %02x %02x %02x %02x %02x, lowpower=%d\n",
+				   read_event_buff[0], read_event_buff[1],
+				   read_event_buff[2], read_event_buff[3],
+				   read_event_buff[4], read_event_buff[5],
+				   read_event_buff[6], read_event_buff[7],
+				   ts->lowpower_status);
+			if (ts->lowpower_status &&
+			    (read_event_buff[0] & 0x3f) == SEC_TS_GESTURE_CODE_DOUBLE_TAP) {
+				input_info(true, &ts->client->dev,
+					   "double-tap wake gesture\n");
+				pm_wakeup_event(&ts->client->dev, 500);
+				input_report_key(ts->input_dev, SEC_TS_KEY_DOUBLE_TAP, 1);
+				input_sync(ts->input_dev);
+				input_report_key(ts->input_dev, SEC_TS_KEY_DOUBLE_TAP, 0);
+			}
+			is_event_remain = 1;
+			break;
+
 		default:
 			input_err(true, &ts->client->dev,
 								"%s: unknown event  %x %x %x %x %x %x\n", __func__,
@@ -1523,6 +1573,7 @@ static int sec_ts_probe(struct i2c_client *client,
 	set_bit(EV_ABS, ts->input_dev->evbit);
 	set_bit(BTN_TOUCH, ts->input_dev->keybit);
 	set_bit(BTN_TOOL_FINGER, ts->input_dev->keybit);
+	input_set_capability(ts->input_dev, EV_KEY, SEC_TS_KEY_DOUBLE_TAP);
 
 #ifdef SEC_TS_SUPPORT_TOUCH_KEY
 	if (ts->plat_data->support_mskey) {
@@ -1582,7 +1633,8 @@ static int sec_ts_probe(struct i2c_client *client,
 	input_info(true, &ts->client->dev, "sec_ts_probe request_irq = %d\n",
 						 client->irq);
 	ret = request_threaded_irq(client->irq, NULL, sec_ts_irq_thread,
-														 ts->plat_data->irq_type | IRQF_ONESHOT,
+																 ts->plat_data->irq_type | IRQF_ONESHOT |
+																 IRQF_NO_SUSPEND,
 														 SEC_TS_I2C_NAME, ts);
 	if (ret < 0) {
 		input_err(true, &ts->client->dev,
@@ -1711,17 +1763,23 @@ void sec_ts_release_all_finger(struct sec_ts_data *ts) {
 }
 
 static int sec_ts_set_lowpowermode(struct sec_ts_data *ts, u8 mode) {
-	int ret = -1;
+	int ret;
+	u8 gesture_mode = mode ? ts->lowpower_flag >> 1 : 0;
 
 	input_err(true, &ts->client->dev, "%s: %s\n", __func__,
 						mode == TO_LOWPOWER_MODE ? "ENTER" : "EXIT");
 
 	ts->power_status = SEC_TS_STATE_POWER_ON;
-	if (mode) {
-		ret = sec_ts_i2c_write(ts, SEC_TS_CMD_SET_POWER_MODE, &mode, 1);
-		if (ret < 0)
-			input_err(true, &ts->client->dev, "%s: failed\n", __func__);
-	}
+	ret = sec_ts_i2c_write(ts, SEC_TS_CMD_GESTURE_MODE,
+			       &gesture_mode, 1);
+	if (ret < 0)
+		input_err(true, &ts->client->dev,
+			  "%s: failed to set gesture mode\n", __func__);
+
+	ret = sec_ts_i2c_write(ts, SEC_TS_CMD_SET_POWER_MODE, &mode, 1);
+	if (ret < 0)
+		input_err(true, &ts->client->dev, "%s: failed to set power mode\n",
+			  __func__);
 
 	ts->lowpower_mode = mode;
 	sec_ts_release_all_finger(ts);
@@ -1829,6 +1887,7 @@ static int sec_ts_input_open(struct input_dev *dev) {
 	if (ts->fw_workdone) {
 		if (ts->lowpower_status) {
 			sec_ts_delay(200);
+			disable_irq_wake(ts->client->irq);
 			sec_ts_set_lowpowermode(ts, TO_TOUCH_MODE);
 			enable_irq(ts->client->irq);
 		} else {

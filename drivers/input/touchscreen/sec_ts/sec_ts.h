@@ -147,6 +147,8 @@
 #define SEC_TS_Event_Buff_Size						8
 #define SEC_TS_SID_GESTURE								0x14
 #define SEC_TS_GESTURE_CODE_AOD						0x00
+#define SEC_TS_GESTURE_CODE_DOUBLE_TAP				0x00
+#define SEC_TS_KEY_DOUBLE_TAP						624
 #define SEC_TS_GESTURE_CODE_SPAY					0x0A
 #define SEC_TS_GESTURE_CODE_SIDE_GESTURE	0x11
 
